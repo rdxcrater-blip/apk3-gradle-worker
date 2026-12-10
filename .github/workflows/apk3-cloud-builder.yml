@@ -1,4 +1,3 @@
-
 name: APK.3 Cloud Builder
 
 on:
@@ -41,45 +40,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install Java 17
+      # 2. Show repository files (helps debugging)
+      - name: Show repository files
+        shell: bash
+        run: |
+          echo "Bundle path input: ${{ inputs.bundle_path }}"
+          echo "Repository contents:"
+          ls -la
+          find . -maxdepth 3 -name "*.zip" -not -path "./.git/*" || true
+
+      # 3. Install Java 17 (no gradle cache here: the project is inside a ZIP)
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      # 3. Install Android SDK
+      # 4. Install Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      # 4. Install Android SDK packages
+      # 5. Install Android SDK packages
       - name: Install SDK components
         shell: bash
         run: |
-          set -euo pipefail
+          set -eo pipefail
 
-          yes | sdkmanager --licenses >/dev/null || true
+          yes | sdkmanager --licenses > /dev/null || true
 
           sdkmanager \
             "platform-tools" \
             "platforms;android-34" \
             "platforms;android-35" \
-            "platforms;android-36" \
             "build-tools;34.0.0" \
-            "build-tools;35.0.0" \
-            "build-tools;36.0.0"
+            "build-tools;35.0.0"
 
           echo "ANDROID_HOME=$ANDROID_HOME"
-          adb version
 
-      # 5. Set up Gradle
+      # 6. Set up Gradle (also handles Gradle caching)
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
 
-      # 6. Validate and extract ZIP
+      # 7. Validate and extract ZIP
       - name: Extract Android project
         shell: bash
         env:
@@ -92,41 +96,30 @@ jobs:
             exit 1
           fi
 
-          if ! unzip -t "$BUNDLE_PATH" >/dev/null; then
+          if ! unzip -t "$BUNDLE_PATH" > /dev/null; then
             echo "::error::Invalid or corrupted ZIP file."
             exit 1
           fi
 
-          rm -rf "$RUNNER_TEMP/apk3_workspace"
-          mkdir -p "$RUNNER_TEMP/apk3_workspace"
+          WORKSPACE="$RUNNER_TEMP/apk3_workspace"
+          rm -rf "$WORKSPACE"
+          mkdir -p "$WORKSPACE"
+          unzip -q "$BUNDLE_PATH" -d "$WORKSPACE"
 
-          unzip -q "$BUNDLE_PATH" \
-            -d "$RUNNER_TEMP/apk3_workspace"
-
-          # Find Gradle project root
-          mapfile -t SETTINGS_FILES < <(
-            find "$RUNNER_TEMP/apk3_workspace" \
-              -maxdepth 8 -type f \
-              \( -name settings.gradle \
-              -o -name settings.gradle.kts \) \
-              | sort
-          )
-
+          # Find Gradle project root (settings file first, then build file)
           PROJECT_ROOT=""
+          SETTINGS_FILE="$(find "$WORKSPACE" -maxdepth 8 -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            | sort | head -n 1)"
 
-          if [ "${#SETTINGS_FILES[@]}" -gt 0 ]; then
-            PROJECT_ROOT="$(dirname "${SETTINGS_FILES[0]}")"
+          if [ -n "$SETTINGS_FILE" ]; then
+            PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
           else
-            mapfile -t BUILD_FILES < <(
-              find "$RUNNER_TEMP/apk3_workspace" \
-                -maxdepth 8 -type f \
-                \( -name build.gradle \
-                -o -name build.gradle.kts \) \
-                | sort
-            )
-
-            if [ "${#BUILD_FILES[@]}" -gt 0 ]; then
-              PROJECT_ROOT="$(dirname "${BUILD_FILES[0]}")"
+            BUILD_FILE="$(find "$WORKSPACE" -maxdepth 8 -type f \
+              \( -name build.gradle -o -name build.gradle.kts \) \
+              | sort | head -n 1)"
+            if [ -n "$BUILD_FILE" ]; then
+              PROJECT_ROOT="$(dirname "$BUILD_FILE")"
             fi
           fi
 
@@ -136,20 +129,17 @@ jobs:
           fi
 
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
-
           echo "Found project: $PROJECT_ROOT"
           ls -la "$PROJECT_ROOT"
 
-      # 7. Prepare Android project
+      # 8. Prepare Android project
       - name: Prepare build environment
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJECT_ROOT"
 
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
-            > local.properties
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
@@ -160,38 +150,17 @@ jobs:
             echo "Gradle Wrapper not found. Using Gradle 8.11.1."
           fi
 
-      # 8. Check Gradle configuration
-      - name: Check Gradle configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_ROOT"
-
-          if [ "$BUILD_COMMAND" = "wrapper" ]; then
-            ./gradlew --version
-          else
-            gradle --version
-          fi
-
       # 9. Build Debug APK
       - name: Compile Android APK
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJECT_ROOT"
 
           if [ "$BUILD_COMMAND" = "wrapper" ]; then
-            ./gradlew \
-              assembleDebug \
-              --no-daemon \
-              --stacktrace
+            ./gradlew assembleDebug --no-daemon --stacktrace
           else
-            gradle \
-              assembleDebug \
-              --no-daemon \
-              --stacktrace
+            gradle assembleDebug --no-daemon --stacktrace
           fi
 
       # 10. Find and verify APK
@@ -202,46 +171,31 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/apk3_output"
+          OUTPUT_DIR="$RUNNER_TEMP/apk3_output"
+          mkdir -p "$OUTPUT_DIR"
 
-          SAFE_NAME="$(echo "$PACKAGE_NAME" \
-            | tr -cd 'a-zA-Z0-9._-')"
-
+          SAFE_NAME="$(echo "$PACKAGE_NAME" | tr -cd 'a-zA-Z0-9._-')"
           if [ -z "$SAFE_NAME" ]; then
             SAFE_NAME="apk3_app"
           fi
 
-          if [ "$SAFE_NAME" != "$PACKAGE_NAME" ]; then
-            echo "::error::Invalid APK filename identifier."
-            exit 1
-          fi
+          APK_PATH="$(find "$PROJECT_ROOT" -type f \
+            -path '*/build/outputs/apk/*' -name '*.apk' \
+            ! -name '*unaligned*' | sort | head -n 1)"
 
-          mapfile -t APK_FILES < <(
-            find "$PROJECT_ROOT" \
-              -type f \
-              -path '*/build/outputs/apk/*' \
-              -name '*.apk' \
-              ! -name '*unaligned*' \
-              | sort
-          )
-
-          if [ "${#APK_FILES[@]}" -eq 0 ]; then
+          if [ -z "$APK_PATH" ]; then
             echo "::error::No APK file was generated."
             exit 1
           fi
-
-          APK_PATH="${APK_FILES[0]}"
 
           if [ ! -s "$APK_PATH" ]; then
             echo "::error::APK file is empty."
             exit 1
           fi
 
-          cp "$APK_PATH" \
-            "$RUNNER_TEMP/apk3_output/${SAFE_NAME}.apk"
-
+          cp "$APK_PATH" "$OUTPUT_DIR/${SAFE_NAME}.apk"
           echo "APK successfully generated."
-          ls -lh "$RUNNER_TEMP/apk3_output/"
+          ls -lh "$OUTPUT_DIR"
 
       # 11. Upload APK
       - name: Upload APK artifact
@@ -260,5 +214,5 @@ jobs:
           echo "=================================="
           echo "APK.3 BUILD SUCCESSFUL"
           echo "Your APK is ready to download."
-          echo "Go to Actions > Artifacts."
+          echo "Go to Actions > this run > Artifacts."
           echo "=================================="
