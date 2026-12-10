@@ -3,7 +3,7 @@ name: APK.3 Cloud Builder
 on:
   workflow_dispatch:
     inputs:
-      job_id: apk-build-001
+      job_id:
         description: "Unique APK.3 build job ID"
         required: true
         type: string
